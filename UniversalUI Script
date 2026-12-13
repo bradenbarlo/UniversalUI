@@ -1,8 +1,9 @@
--- UniversalUI v3: loading screen, then a glass panel with Home and Movement tabs.
+-- UniversalUI v3: loading screen, then a glass panel with Home, Movement, and optional modules.
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
@@ -1897,7 +1898,459 @@ local function buildMovement()
 end
 
 ---------------------------------------------------------------------------
+-- Optional client-side building module
+---------------------------------------------------------------------------
+local function buildModules()
+	local modulesPage = addTab("Modules")
+	create("UIListLayout", {
+		Padding = UDim.new(0, 12),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}).Parent = modulesPage
+
+	label({
+		Name = "ModulesIntro",
+		LayoutOrder = 0,
+		Size = UDim2.new(1, 0, 0, 42),
+		Text = "Turn modules on to add their tools to the sidebar.",
+		TextColor3 = WHITE,
+		TextSize = 15,
+		TextTransparency = MUTED,
+		TextWrapped = true,
+		Parent = modulesPage,
+	})
+
+	local builderEnabled = false
+	local builderPage
+	local selectedPart
+	local placementMode = false
+	local selectedShape = "Block"
+	local buildFolder
+	local buildStatus
+	local buildModeButton
+	local shapeButtons = {}
+	local buildColors = {
+		Color3.fromRGB(230, 230, 235),
+		Color3.fromRGB(105, 180, 255),
+		Color3.fromRGB(255, 150, 115),
+		Color3.fromRGB(130, 220, 160),
+		Color3.fromRGB(205, 150, 255),
+	}
+	local colorIndex = 1
+
+	local transformMode = "Move"
+	local toolButtons = {}
+	local dragStartCFrame
+	local dragStartSize
+	local axisForFace = {
+		[Enum.NormalId.Right] = Vector3.xAxis,
+		[Enum.NormalId.Left] = -Vector3.xAxis,
+		[Enum.NormalId.Top] = Vector3.yAxis,
+		[Enum.NormalId.Bottom] = -Vector3.yAxis,
+		[Enum.NormalId.Back] = Vector3.zAxis,
+		[Enum.NormalId.Front] = -Vector3.zAxis,
+	}
+	local axisForRotation = {
+		[Enum.Axis.X] = Vector3.xAxis,
+		[Enum.Axis.Y] = Vector3.yAxis,
+		[Enum.Axis.Z] = Vector3.zAxis,
+	}
+	local setBuildStatus
+	local refreshSelectionStatus
+
+	local selectionBox = Instance.new("SelectionBox")
+	selectionBox.Name = "BuildingToolsSelection"
+	selectionBox.LineThickness = 0.04
+	selectionBox.Color3 = Color3.fromRGB(95, 170, 255)
+	selectionBox.Visible = false
+	selectionBox.Parent = playerGui
+
+	local handles = Instance.new("Handles")
+	handles.Name = "BuildingToolsHandles"
+	handles.Faces = Faces.new(Enum.NormalId.Right, Enum.NormalId.Left, Enum.NormalId.Top, Enum.NormalId.Bottom, Enum.NormalId.Back, Enum.NormalId.Front)
+	handles.Style = Enum.HandlesStyle.Movement
+	handles.Visible = false
+	handles.Parent = playerGui
+
+	local arcHandles = Instance.new("ArcHandles")
+	arcHandles.Name = "BuildingToolsArcHandles"
+	arcHandles.Axes = Axes.new(Enum.Axis.X, Enum.Axis.Y, Enum.Axis.Z)
+	arcHandles.Visible = false
+	arcHandles.Parent = playerGui
+
+	local function updateGizmoVisibility()
+		local active = builderEnabled and selectedPart ~= nil and selectedPart.Parent ~= nil and not placementMode
+		selectionBox.Adornee = if active then selectedPart else nil
+		selectionBox.Visible = active
+		handles.Adornee = if active and transformMode ~= "Rotate" then selectedPart else nil
+		handles.Visible = active and transformMode ~= "Rotate"
+		arcHandles.Adornee = if active and transformMode == "Rotate" then selectedPart else nil
+		arcHandles.Visible = active and transformMode == "Rotate"
+	end
+
+	local function setTransformMode(mode)
+		transformMode = mode
+		handles.Style = if mode == "Scale" then Enum.HandlesStyle.Resize else Enum.HandlesStyle.Movement
+		for name, b in toolButtons do
+			b.BackgroundTransparency = if name == mode then 0.55 else 0.88
+		end
+		updateGizmoVisibility()
+		if setBuildStatus then
+			setBuildStatus(mode .. " tool selected. Drag an axis handle on the part.")
+		end
+	end
+
+	setBuildStatus = function(text)
+		if buildStatus and buildStatus.Parent then
+			buildStatus.Text = text
+		end
+	end
+
+	refreshSelectionStatus = function()
+		if selectedPart and selectedPart.Parent then
+			setBuildStatus("Selected: " .. selectedPart.Name .. "  •  " .. tostring(selectedPart.Size))
+		else
+			selectedPart = nil
+			setBuildStatus(if placementMode then "Place mode: click a surface to build." else "Select a part you built to edit it.")
+		end
+		updateGizmoVisibility()
+	end
+
+	local function getBuildFolder()
+		if not buildFolder or not buildFolder.Parent then
+			buildFolder = Workspace:FindFirstChild("UniversalUI_ClientBuilds_" .. player.UserId)
+			if not buildFolder then
+				buildFolder = Instance.new("Folder")
+				buildFolder.Name = "UniversalUI_ClientBuilds_" .. player.UserId
+				buildFolder.Parent = Workspace
+			end
+		end
+		return buildFolder
+	end
+
+	local function setPlacementMode(enabled)
+		placementMode = enabled
+		if buildModeButton then
+			buildModeButton.Text = if enabled then "Place mode: On" else "Place mode: Off"
+		end
+		updateGizmoVisibility()
+		refreshSelectionStatus()
+	end
+
+	local function actionButton(parent, text, callback, width)
+		local b = button(text, {
+			Size = UDim2.fromOffset(width or 50, 30),
+			TextSize = 13,
+		})
+		b.Parent = parent
+		b.Activated:Connect(callback)
+		return b
+	end
+
+	local function actionRow(parent, order, title, actions)
+		local row = card({
+			Name = title:gsub("%W", "") .. "Controls",
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, 68),
+		}, {
+			create("UIPadding", {
+				PaddingLeft = UDim.new(0, 12),
+				PaddingRight = UDim.new(0, 10),
+				PaddingTop = UDim.new(0, 5),
+			}),
+			label({ Name = "Title", Size = UDim2.new(1, 0, 0, 18), FontFace = MEDIUM, Text = title, TextSize = 13 }),
+		})
+		row.Parent = parent
+		local controls = create("Frame", {
+			Name = "Controls",
+			BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(0, 23),
+			Size = UDim2.new(1, 0, 0, 34),
+		}, {
+			create("UIListLayout", {
+				FillDirection = Enum.FillDirection.Horizontal,
+				Padding = UDim.new(0, 6),
+				SortOrder = Enum.SortOrder.LayoutOrder,
+				VerticalAlignment = Enum.VerticalAlignment.Center,
+			}),
+		})
+		controls.Parent = row
+		for _, action in actions do
+			actionButton(controls, action[1], action[2], action[3])
+		end
+		return row
+	end
+
+	local function connectHandleEvents()
+		handles.MouseButton1Down:Connect(function()
+			if selectedPart and selectedPart.Parent then
+				dragStartCFrame = selectedPart.CFrame
+				dragStartSize = selectedPart.Size
+			end
+		end)
+		handles.MouseDrag:Connect(function(face, distance)
+			if not (selectedPart and selectedPart.Parent and dragStartCFrame and dragStartSize) then
+				return
+			end
+			local localAxis = axisForFace[face]
+			if transformMode == "Move" then
+				selectedPart.CFrame = dragStartCFrame + dragStartCFrame:VectorToWorldSpace(localAxis * distance)
+			elseif transformMode == "Scale" then
+				local startSize = dragStartSize
+				local newSize = Vector3.new(
+					math.max(0.2, startSize.X + (localAxis.X ~= 0 and distance or 0)),
+					math.max(0.2, startSize.Y + (localAxis.Y ~= 0 and distance or 0)),
+					math.max(0.2, startSize.Z + (localAxis.Z ~= 0 and distance or 0))
+				)
+				local effectiveDelta = if localAxis.X ~= 0 then newSize.X - startSize.X elseif localAxis.Y ~= 0 then newSize.Y - startSize.Y else newSize.Z - startSize.Z
+				selectedPart.Size = newSize
+				selectedPart.CFrame = dragStartCFrame + dragStartCFrame:VectorToWorldSpace(localAxis * (effectiveDelta * 0.5))
+			end
+		end)
+		handles.MouseButton1Up:Connect(function()
+			dragStartCFrame, dragStartSize = nil, nil
+			refreshSelectionStatus()
+		end)
+
+		arcHandles.MouseButton1Down:Connect(function()
+			if selectedPart and selectedPart.Parent then
+				dragStartCFrame = selectedPart.CFrame
+			end
+		end)
+		arcHandles.MouseDrag:Connect(function(axis, relativeAngle)
+			if selectedPart and selectedPart.Parent and dragStartCFrame then
+				selectedPart.CFrame = dragStartCFrame * CFrame.fromAxisAngle(axisForRotation[axis], relativeAngle)
+			end
+		end)
+		arcHandles.MouseButton1Up:Connect(function()
+			dragStartCFrame, dragStartSize = nil, nil
+			refreshSelectionStatus()
+		end)
+	end
+	connectHandleEvents()
+
+	local function ensureBuilderTab()
+		if builderPage and builderPage.Parent then
+			return
+		end
+		local page, tab = addTab("Building Tools")
+		builderPage = page
+		create("UIListLayout", {
+			Padding = UDim.new(0, 8),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		}).Parent = page
+
+		label({
+			Name = "BuilderIntro",
+				LayoutOrder = 0,
+			Size = UDim2.new(1, 0, 0, 38),
+			Text = "Build locally with anchored parts. Other players and the server will not see these edits.",
+			TextSize = 13,
+			TextTransparency = MUTED,
+			TextWrapped = true,
+			Parent = page,
+		})
+
+		buildModeButton = button("Place mode: Off", {
+			Name = "PlacementMode",
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 36),
+			TextSize = 14,
+		})
+		buildModeButton.Parent = page
+		buildModeButton.Activated:Connect(function()
+			setPlacementMode(not placementMode)
+		end)
+
+		local shapeRow = card({
+			Name = "Shapes",
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, 62),
+		}, {
+			create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 5) }),
+			label({ Name = "Title", Size = UDim2.new(1, 0, 0, 18), FontFace = MEDIUM, Text = "Part shape", TextSize = 13 }),
+		})
+		shapeRow.Parent = page
+		local shapeControls = create("Frame", {
+			Name = "Controls", BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 30),
+		}, {
+			create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }),
+		})
+		shapeControls.Parent = shapeRow
+		for _, shape in { "Block", "Ball", "Cylinder", "Wedge", "CornerWedge" } do
+			local text = if shape == "CornerWedge" then "Corner" else shape
+			local shapeButton = actionButton(shapeControls, text, function()
+				selectedShape = shape
+				for name, b in shapeButtons do
+					b.BackgroundTransparency = if name == shape then 0.55 else 0.88
+				end
+				setBuildStatus("Shape set to " .. shape .. ". Click Place mode, then click a surface.")
+			end, if shape == "CornerWedge" then 66 else 58)
+			shapeButtons[shape] = shapeButton
+		end
+		shapeButtons.Block.BackgroundTransparency = 0.55
+
+		buildStatus = label({
+			Name = "Status",
+				LayoutOrder = 4,
+			Size = UDim2.new(1, 0, 0, 24),
+			Text = "Select a part you built to edit it.",
+			TextSize = 12,
+			TextTransparency = MUTED,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+			Parent = page,
+		})
+
+		local toolRow = create("Frame", {
+			Name = "TransformTools",
+			BackgroundTransparency = 1,
+			LayoutOrder = 3,
+			Size = UDim2.new(1, 0, 0, 36),
+		}, {
+			create("UIListLayout", {
+				FillDirection = Enum.FillDirection.Horizontal,
+				Padding = UDim.new(0, 8),
+				SortOrder = Enum.SortOrder.LayoutOrder,
+			}),
+		})
+		toolRow.Parent = page
+		for _, mode in { "Move", "Scale", "Rotate" } do
+			local b = actionButton(toolRow, mode, function()
+				setTransformMode(mode)
+			end, 82)
+			toolButtons[mode] = b
+		end
+		setTransformMode("Move")
+
+		actionRow(page, 5, "Part actions", {
+			{ "Duplicate", function()
+				if selectedPart and selectedPart.Parent then
+					local copy = selectedPart:Clone()
+					copy.CFrame += Vector3.new(2, 0, 0)
+					copy.Parent = getBuildFolder()
+					selectedPart = copy
+					refreshSelectionStatus()
+				end
+			end, 82 },
+			{ "Color", function()
+				if selectedPart then
+					colorIndex = colorIndex % #buildColors + 1
+					selectedPart.Color = buildColors[colorIndex]
+				end
+			end },
+			{ "Anchor", function()
+				if selectedPart then
+					selectedPart.Anchored = not selectedPart.Anchored
+					setBuildStatus("Anchored: " .. tostring(selectedPart.Anchored))
+				end
+			end, 68 },
+			{ "Delete", function()
+				if selectedPart then
+					selectedPart:Destroy()
+					selectedPart = nil
+					refreshSelectionStatus()
+				end
+			end, 62 },
+		})
+
+		-- Keep each new tab in the same sidebar styling and navigation system.
+		return tab
+	end
+
+	local function removeBuilderTab()
+		for index, entry in tabs do
+			if entry.name == "Building Tools" then
+				local wasSelected = currentTab == entry.name
+				table.remove(tabs, index)
+				entry.button:Destroy()
+				entry.page:Destroy()
+				builderPage = nil
+				buildStatus = nil
+				buildModeButton = nil
+				shapeButtons = {}
+				for i, remaining in tabs do
+					remaining.index = i
+					remaining.button.Position = UDim2.fromOffset(0, (i - 1) * (TAB_HEIGHT + TAB_GAP))
+				end
+				if wasSelected then
+					currentTab = nil
+					selectTab("Modules", true)
+				end
+				return
+			end
+		end
+	end
+
+	local moduleToggle = makeToggle(modulesPage, 1, "BuildingToolsModule", "Building Tools", "Build and edit parts on your client.", false)
+	moduleToggle.onChange = function(enabled)
+		builderEnabled = enabled
+		if enabled then
+			ensureBuilderTab()
+		else
+			setPlacementMode(false)
+			removeBuilderTab()
+		end
+	end
+
+	UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if not builderEnabled or gameProcessed or UserInputService:GetFocusedTextBox() then
+			return
+		end
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+			return
+		end
+		local point = Vector2.new(input.Position.X, input.Position.Y)
+		for _, guiObject in playerGui:GetGuiObjectsAtPosition(point.X, point.Y) do
+			if guiObject == screenGui or guiObject:IsDescendantOf(screenGui) then
+				return
+			end
+		end
+
+		local camera = Workspace.CurrentCamera
+		if not camera then
+			return
+		end
+		local ray = camera:ScreenPointToRay(point.X, point.Y)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { player.Character }
+		local result = Workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+
+		if placementMode then
+			if not result then
+				setBuildStatus("Aim at a surface to place a part.")
+				return
+			end
+			local partClass = if selectedShape == "Wedge" then "WedgePart" elseif selectedShape == "CornerWedge" then "CornerWedgePart" else "Part"
+			local part = Instance.new(partClass)
+			part.Name = selectedShape
+			if selectedShape == "Ball" then
+				part.Shape = Enum.PartType.Ball
+			elseif selectedShape == "Cylinder" then
+				part.Shape = Enum.PartType.Cylinder
+			end
+			part.Size = Vector3.new(4, 1, 4)
+			part.Anchored = true
+			part.CanCollide = true
+			part.Color = buildColors[colorIndex]
+			part.Material = Enum.Material.SmoothPlastic
+			part.Position = result.Position + result.Normal * (part.Size.Y * 0.5)
+			part.Parent = getBuildFolder()
+			selectedPart = part
+			refreshSelectionStatus()
+		elseif result and buildFolder and result.Instance:IsDescendantOf(buildFolder) then
+			selectedPart = result.Instance
+			refreshSelectionStatus()
+		else
+			selectedPart = nil
+			refreshSelectionStatus()
+		end
+	end)
+end
+
+---------------------------------------------------------------------------
 -- Dragging and minimize-to-dot
+
 ---------------------------------------------------------------------------
 local DOT_SIZE = 52
 local dot, dotCorner, dotScale, dotIcon
@@ -2118,6 +2571,7 @@ local stages = {
 	end },
 	{ "Setting up home", buildHome },
 	{ "Loading movement", buildMovement },
+	{ "Loading modules", buildModules },
 	{ "Finishing touches", function()
 		buildWindowControls()
 		selectTab("Home", true)
